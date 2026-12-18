@@ -11,4 +11,4 @@ pub use crate::debugger::Debugger;
 pub use crate::err::{DebuggerError, Result};
 pub use crate::handle::TraceeHandle;
 pub use crate::ptrace_thread::PtraceThread;
-pub use crate::task::{Spawner, Task};
+pub use crate::task::{Spawner, Task, TaskBkPt, TaskSwBkPt};
