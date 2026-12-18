@@ -36,6 +36,7 @@ pub struct Debugger {
     on_step: Vec<(TaskID, oneshot::Sender<()>)>,
     on_continue: Vec<(TaskID, oneshot::Sender<()>)>,
     req_control: VecDeque<(TaskID, oneshot::Sender<()>)>,
+    unhandled_event: Option<Signal>,
 
     hw_bps: [Option<(TaskID, HardwareBreakpoint, mpsc::Sender<user_regs_struct>)>; 4],
     sw_bps: Vec<(
@@ -182,6 +183,7 @@ impl Debugger {
         self.prestop_state = prev_state;
 
         let event = self.classify_events(&batch, &self.prestop_state).await?;
+        self.unhandled_event = event.unhandled_signal;
         tracing::trace!("Handled all wait_pids");
 
         // Handle uninstall phase of software breakpoint
@@ -619,7 +621,8 @@ impl Debugger {
 
         // Handle any step requests
         if !self.on_step.is_empty() {
-            self.handle.step(None).await?;
+            let sig = self.unhandled_event.take();
+            self.handle.step(sig).await?;
             // Step requests handled after step
             self.exec_state = ExecutionState::PendingStop(StopReason::Stepping { restore: None });
             tracing::trace!("Resuming step");
@@ -628,7 +631,8 @@ impl Debugger {
 
         // Handle any continue requests
         tracing::trace!("Resuming cont");
-        self.handle.cont(None).await?;
+        let sig = self.unhandled_event.take();
+        self.handle.cont(sig).await?;
         self.exec_state = ExecutionState::Running;
         self.send_continues().await;
         Ok(())
