@@ -124,3 +124,26 @@ pub enum HwBreakpointSize {
     Bytes4,
     Bytes8,
 }
+
+impl SoftwareBreakpoint {
+    pub fn set_enable(&self, is_enabled: bool) -> SoftwareBreakpoint {
+        SoftwareBreakpoint {
+            is_enabled,
+            ..*self
+        }
+    }
+
+    pub fn location(&self, location: i64) -> SoftwareBreakpoint {
+        SoftwareBreakpoint {
+            loc: location,
+            ..*self
+        }
+    }
+
+    pub fn original_byte(&self, original_byte: u8) -> SoftwareBreakpoint {
+        SoftwareBreakpoint {
+            orig_byte: original_byte,
+            ..*self
+        }
+    }
+}
