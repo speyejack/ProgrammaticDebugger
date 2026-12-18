@@ -398,7 +398,7 @@ impl Debugger {
                 let _ = self.attempt_resume().await;
             }
             DebuggerMessage::Continue(id, sender) => {
-                tracing::debug!("Debugger got {id} wants continue");
+                tracing::trace!("Debugger got {id} wants continue");
                 self.on_continue.push((id, sender));
                 self.tstatus.insert(id, TaskStatus::Waiting);
             }
@@ -406,7 +406,7 @@ impl Debugger {
             //     self.tstatus.insert(id, TaskStatus::Waiting);
             // }
             DebuggerMessage::Step(id, sender) => {
-                tracing::debug!("Debugger got {id} wants step");
+                tracing::trace!("Debugger got {id} wants step");
                 self.on_step.push((id, sender));
                 self.tstatus.insert(id, TaskStatus::Waiting);
             }
