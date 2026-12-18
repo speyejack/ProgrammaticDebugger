@@ -106,7 +106,7 @@ impl Task {
         }
     }
 
-    pub async fn create_sw_bkpt(&mut self) -> Option<TaskBkPt> {
+    pub async fn create_sw_bkpt(&mut self) -> Option<TaskSwBkPt> {
         let (send, reply) = oneshot::channel();
         self.sender
             .send(DebuggerMessage::CreateSwBreakpoint(self.id, send))
@@ -114,7 +114,7 @@ impl Task {
             .ok()?;
         let out = reply.await.unwrap();
         if let Some((bk, channel)) = out {
-            Some(TaskBkPt {
+            Some(TaskSwBkPt {
                 bk_pt: bk,
                 sender: self.sender.clone(),
                 recv: channel,

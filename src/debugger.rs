@@ -131,7 +131,7 @@ impl Debugger {
                 delayed_msgs: Default::default(),
                 exec_state: ExecutionState::Running,
                 prestop_state: ExecutionState::Running,
-                sw_bps: todo!(),
+                sw_bps: Default::default(),
             },
             spawner,
             thread,
