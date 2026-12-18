@@ -10,7 +10,7 @@ use nix::sys::mman::{MapFlags, ProtFlags};
 
 use crate::{
     Result, TraceeHandle,
-    breakpoint::HardwareBreakpoint,
+    breakpoint::{HardwareBreakpoint, SoftwareBreakpoint},
     debugger::{DebuggerMessage, StoppedMessage, TaskID},
     err::{FromMpscSend, FromOneshotRecv},
 };
@@ -42,7 +42,7 @@ impl Task {
         let (send, reply) = oneshot::channel();
         let _ = self
             .sender
-            .send(DebuggerMessage::RemoveTask((self.id, send)))
+            .send(DebuggerMessage::RemoveTask(self.id, send))
             .await;
         let _ = reply.await;
     }
@@ -54,7 +54,7 @@ impl Task {
     pub async fn cont(&mut self) -> Result<()> {
         let (send, reply) = oneshot::channel();
         self.sender
-            .send(DebuggerMessage::Continue((self.id, send)))
+            .send(DebuggerMessage::Continue(self.id, send))
             .await
             .with_err("task continue")?;
         Ok(reply.await.with_err("task continue")?)
@@ -63,7 +63,7 @@ impl Task {
     pub async fn step(&mut self) -> Result<()> {
         let (send, reply) = oneshot::channel();
         self.sender
-            .send(DebuggerMessage::Step((self.id, send)))
+            .send(DebuggerMessage::Step(self.id, send))
             .await
             .with_err("task step")?;
         Ok(reply.await.with_err("task continue")?)
@@ -72,7 +72,7 @@ impl Task {
     pub async fn request_control(&mut self) -> Result<()> {
         let (send, reply) = oneshot::channel();
         self.sender
-            .send(DebuggerMessage::ReqControl((self.id, send)))
+            .send(DebuggerMessage::ReqControl(self.id, send))
             .await
             .with_err("task req control")?;
         Ok(reply.await.with_err("task req control")?)
@@ -81,7 +81,7 @@ impl Task {
     pub async fn interrupt(&mut self) -> Result<()> {
         let (send, reply) = oneshot::channel();
         self.sender
-            .send(DebuggerMessage::Interrupt((self.id, send)))
+            .send(DebuggerMessage::Interrupt(self.id, send))
             .await
             .with_err("task interrupt")?;
         reply.await.with_err("task interrupt")??;
@@ -91,7 +91,25 @@ impl Task {
     pub async fn create_hw_bkpt(&mut self) -> Option<TaskBkPt> {
         let (send, reply) = oneshot::channel();
         self.sender
-            .send(DebuggerMessage::CreateHwBreakpoint((self.id, send)))
+            .send(DebuggerMessage::CreateHwBreakpoint(self.id, send))
+            .await
+            .ok()?;
+        let out = reply.await.unwrap();
+        if let Some((bk, channel)) = out {
+            Some(TaskBkPt {
+                bk_pt: bk,
+                sender: self.sender.clone(),
+                recv: channel,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub async fn create_sw_bkpt(&mut self) -> Option<TaskBkPt> {
+        let (send, reply) = oneshot::channel();
+        self.sender
+            .send(DebuggerMessage::CreateSwBreakpoint(self.id, send))
             .await
             .ok()?;
         let out = reply.await.unwrap();
@@ -229,11 +247,11 @@ impl TaskBkPt {
         let (send, reply) = oneshot::channel();
         self.sender
             .send(DebuggerMessage::StoppedMessage(
-                StoppedMessage::ModifyHwBreakpoint((bp, send)),
+                StoppedMessage::ModifyHwBreakpoint(bp, send),
             ))
             .await
-            .with_err("breakpoint modify")?;
-        Ok(reply.await.with_err("breakpoint modify")?)
+            .with_err("hw breakpoint modify")?;
+        Ok(reply.await.with_err("hw breakpoint modify")?)
     }
 
     pub async fn delete(&mut self, bp: HardwareBreakpoint) -> Result<()> {
@@ -241,11 +259,11 @@ impl TaskBkPt {
         let (send, reply) = oneshot::channel();
         self.sender
             .send(DebuggerMessage::StoppedMessage(
-                StoppedMessage::DeleteHwBreakpoint((bp, Some(send))),
+                StoppedMessage::DeleteHwBreakpoint(bp, Some(send)),
             ))
             .await
-            .with_err("breakpoint delete")?;
-        Ok(reply.await.with_err("breakpoint delete")?)
+            .with_err("hw breakpoint delete")?;
+        Ok(reply.await.with_err("hw breakpoint delete")?)
     }
 
     pub async fn wait_break(&mut self) -> Option<user_regs_struct> {
@@ -256,7 +274,60 @@ impl TaskBkPt {
 impl Drop for TaskBkPt {
     fn drop(&mut self) {
         let _ = self.sender.try_send(DebuggerMessage::StoppedMessage(
-            StoppedMessage::DeleteHwBreakpoint((self.bk_pt, None)),
+            StoppedMessage::DeleteHwBreakpoint(self.bk_pt, None),
+        ));
+    }
+}
+
+pub struct TaskSwBkPt {
+    bk_pt: SoftwareBreakpoint,
+    sender: mpsc::Sender<DebuggerMessage>,
+    recv: mpsc::Receiver<user_regs_struct>,
+}
+
+impl TaskSwBkPt {
+    pub fn current(&self) -> SoftwareBreakpoint {
+        self.bk_pt
+    }
+
+    pub async fn modify<F>(&mut self, func: F) -> Result<()>
+    where
+        F: FnOnce(SoftwareBreakpoint) -> SoftwareBreakpoint,
+    {
+        let bp = func(self.bk_pt);
+        self.bk_pt = bp;
+
+        let (send, reply) = oneshot::channel();
+        self.sender
+            .send(DebuggerMessage::StoppedMessage(
+                StoppedMessage::ModifySwBreakpoint(bp, send),
+            ))
+            .await
+            .with_err("sw breakpoint modify")?;
+        Ok(reply.await.with_err("sw breakpoint modify")?)
+    }
+
+    pub async fn delete(&mut self, bp: SoftwareBreakpoint) -> Result<()> {
+        self.bk_pt = bp;
+        let (send, reply) = oneshot::channel();
+        self.sender
+            .send(DebuggerMessage::StoppedMessage(
+                StoppedMessage::DeleteSwBreakpoint(bp, Some(send)),
+            ))
+            .await
+            .with_err("sw breakpoint delete")?;
+        Ok(reply.await.with_err("sw breakpoint delete")?)
+    }
+
+    pub async fn wait_break(&mut self) -> Option<user_regs_struct> {
+        self.recv.recv().await.ok()
+    }
+}
+
+impl Drop for TaskSwBkPt {
+    fn drop(&mut self) {
+        let _ = self.sender.try_send(DebuggerMessage::StoppedMessage(
+            StoppedMessage::DeleteSwBreakpoint(self.bk_pt, None),
         ));
     }
 }

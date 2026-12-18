@@ -1,6 +1,14 @@
 use std::mem::offset_of;
 
 #[derive(Debug, Clone, Copy)]
+pub struct SoftwareBreakpoint {
+    pub(crate) id: usize,
+    pub is_enabled: bool,
+    pub loc: i64,
+    pub orig_byte: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct HardwareBreakpoint {
     pub(crate) id: usize,
     pub is_enabled: bool,

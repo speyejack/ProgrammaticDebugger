@@ -4,17 +4,22 @@ use std::{
 };
 
 use futures::{SinkExt, channel::mpsc};
-use nix::{libc::user_regs_struct, sys::wait::WaitStatus, unistd::Pid};
+use nix::{
+    libc::user_regs_struct,
+    sys::{signal::Signal, wait::WaitStatus},
+    unistd::Pid,
+};
 
 use crate::{
     Result, Spawner, TraceeHandle,
-    breakpoint::HardwareBreakpoint,
+    breakpoint::{HardwareBreakpoint, SoftwareBreakpoint},
     comms::StopBatch,
     err::{FromMpscSend, FromOneshotSend},
     ptrace_thread::PtraceThread,
 };
 
 pub type TaskID = usize;
+pub type BreakpointID = usize;
 
 pub struct Debugger {
     handle: Arc<TraceeHandle>,
@@ -23,9 +28,9 @@ pub struct Debugger {
 
     tstatus: HashMap<TaskID, TaskStatus>,
     next_id: usize,
+    exec_state: ExecutionState,
+    prestop_state: ExecutionState,
 
-    is_stopped: bool,
-    is_stepping: bool,
     delayed_msgs: VecDeque<StoppedMessage>,
     on_interrupt: Vec<(TaskID, oneshot::Sender<Result<()>>)>,
     on_step: Vec<(TaskID, oneshot::Sender<()>)>,
@@ -33,6 +38,10 @@ pub struct Debugger {
     req_control: VecDeque<(TaskID, oneshot::Sender<()>)>,
 
     hw_bps: [Option<(TaskID, HardwareBreakpoint, mpsc::Sender<user_regs_struct>)>; 4],
+    sw_bps: Vec<(
+        SoftwareBreakpoint,
+        Vec<(TaskID, mpsc::Sender<user_regs_struct>)>,
+    )>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -41,32 +50,58 @@ enum TaskStatus {
     Waiting,
 }
 
+enum ExecutionState {
+    Running,
+    PendingStop(StopReason),
+    Stopped,
+}
+
+enum StopReason {
+    UserInterrupt,
+    MessageProcessing,
+    Stepping { restore: Option<BreakpointID> },
+}
+
+struct StopEvent {
+    interrupt: bool,
+    step: bool,
+    unhandled_signal: Option<Signal>,
+
+    regs: Option<user_regs_struct>,
+    hardware: Option<u8>, // D6
+    software: Option<BreakpointID>,
+}
+
 pub(crate) enum DebuggerMessage {
     CreateNewTask(oneshot::Sender<TaskID>),
-    RemoveTask((TaskID, oneshot::Sender<()>)),
+    RemoveTask(TaskID, oneshot::Sender<()>),
     TaskDropped(TaskID),
 
-    Continue((TaskID, oneshot::Sender<()>)),
-    Step((TaskID, oneshot::Sender<()>)),
+    Continue(TaskID, oneshot::Sender<()>),
+    Step(TaskID, oneshot::Sender<()>),
 
-    Interrupt((TaskID, oneshot::Sender<Result<()>>)),
-    ReqControl((TaskID, oneshot::Sender<()>)),
-    // CreateBreakpoint,
-    // DeleteBreakpoint(oneshot::Sender<()>),
-    //
+    Interrupt(TaskID, oneshot::Sender<Result<()>>),
+    ReqControl(TaskID, oneshot::Sender<()>),
+    CreateSwBreakpoint(
+        TaskID,
+        oneshot::Sender<Option<(SoftwareBreakpoint, mpsc::Receiver<user_regs_struct>)>>,
+    ),
     CreateHwBreakpoint(
-        (
-            TaskID,
-            oneshot::Sender<Option<(HardwareBreakpoint, mpsc::Receiver<user_regs_struct>)>>,
-        ),
+        TaskID,
+        oneshot::Sender<Option<(HardwareBreakpoint, mpsc::Receiver<user_regs_struct>)>>,
     ),
     StoppedMessage(StoppedMessage),
     GracefulShutdown,
 }
 
 pub(crate) enum StoppedMessage {
-    ModifyHwBreakpoint((HardwareBreakpoint, oneshot::Sender<()>)),
-    DeleteHwBreakpoint((HardwareBreakpoint, Option<oneshot::Sender<()>>)),
+    // TODO: Properly implement sw breakpoints
+    // multiple breakpoint ids need to associate with a breakpoint.
+    // that way breakpoints are independent and ids can just map to the relevent sw breakpoint
+    ModifySwBreakpoint(SoftwareBreakpoint, oneshot::Sender<()>),
+    DeleteSwBreakpoint(SoftwareBreakpoint, Option<oneshot::Sender<()>>),
+    ModifyHwBreakpoint(HardwareBreakpoint, oneshot::Sender<()>),
+    DeleteHwBreakpoint(HardwareBreakpoint, Option<oneshot::Sender<()>>),
 }
 
 impl Debugger {
@@ -87,14 +122,15 @@ impl Debugger {
                 event_recv,
                 tstatus: Default::default(),
                 next_id: 0,
-                is_stopped: false,
-                is_stepping: false,
                 on_interrupt: Default::default(),
                 on_step: Default::default(),
                 on_continue: Default::default(),
                 req_control: Default::default(),
                 hw_bps: [const { None }; 4],
                 delayed_msgs: Default::default(),
+                exec_state: ExecutionState::Running,
+                prestop_state: ExecutionState::Running,
+                sw_bps: todo!(),
             },
             spawner,
             thread,
@@ -142,49 +178,52 @@ impl Debugger {
 
     // This function needs to be refactored to handle each event better, likely queuing them up
     async fn handle_stopping(&mut self, batch: StopBatch) -> Result<()> {
-        let d6o = HardwareBreakpoint::d6_addr();
+        let prev_state = std::mem::replace(&mut self.exec_state, ExecutionState::Stopped);
+        self.prestop_state = prev_state;
 
-        let mut stepped = false;
-        let mut hw_d6 = None;
-        for (event, _) in batch.events {
-            match event {
-                WaitStatus::PtraceEvent(_pid, signal, _) => match signal {
-                    nix::sys::signal::Signal::SIGTRAP if self.is_stepping => {
-                        stepped = true;
+        let event = self.classify_events(&batch, &self.prestop_state).await?;
+        tracing::trace!("Handled all wait_pids");
+
+        // Handle uninstall phase of software breakpoint
+        if let Some(bp_id) = event.software {
+            let mut regs = event.regs.unwrap();
+            let target_rip = event.regs.unwrap().rip.saturating_sub(1);
+            if let Some((bp, _)) = self.sw_bps.get(bp_id) {
+                self.handle
+                    .write_vec_memory(target_rip as usize, vec![bp.orig_byte])
+                    .await?;
+                regs.rip = target_rip;
+                self.handle.setregs(regs).await?;
+                self.handle.cont(None).await?;
+                self.exec_state = ExecutionState::PendingStop(StopReason::Stepping {
+                    restore: Some(bp_id),
+                });
+                // Program is running again, early return
+                return Ok(());
+            }
+        }
+
+        // Handle break phase of software breakpoint
+        if let ExecutionState::PendingStop(StopReason::Stepping { restore: Some(x) }) =
+            self.exec_state
+        {
+            if let Some((_bp, tasks)) = self.sw_bps.get_mut(x) {
+                let regs = event.regs.unwrap();
+                for (task_id, sender) in tasks.iter_mut() {
+                    if let Some(task_status) = self.tstatus.get_mut(task_id) {
+                        *task_status = TaskStatus::Running;
+                        sender
+                            .send(regs)
+                            .await
+                            .with_err("debugger resuming task on sw bp")?;
                     }
-                    nix::sys::signal::Signal::SIGTRAP => {
-                        let d6 = self.handle.read_user(d6o).await? & 0xF;
-                        if d6 > 0 {
-                            hw_d6 = Some(d6);
-                        }
-                    }
-                    sig => tracing::warn!("Unhandled ptrace event status signal: {sig}"),
-                },
-                WaitStatus::Stopped(_pid, signal) => match signal {
-                    nix::sys::signal::Signal::SIGTRAP if self.is_stepping => {
-                        stepped = true;
-                    }
-                    nix::sys::signal::Signal::SIGTRAP => {
-                        let d6 = self.handle.read_user(d6o).await? & 0xF;
-                        if d6 > 0 {
-                            hw_d6 = Some(d6);
-                        }
-                    }
-                    sig => tracing::warn!("Unhandled stop event status signal: {sig}"),
-                },
-                status => {
-                    let info = self.handle.getsiginfo().await;
-                    tracing::warn!("Unhandled event: {status:?} with info {info:?}");
                 }
             }
         }
 
-        tracing::trace!("Handled all wait_pids");
-        self.is_stopped = true;
-
         // Handle hardware breakpoint
-        if let Some(mut d6) = hw_d6 {
-            let regs = self.handle.getregs().await?;
+        if let Some(mut d6) = event.hardware {
+            let regs = event.regs.unwrap();
             while d6 > 0 {
                 let idx = d6.trailing_zeros() as usize;
                 // tracing::trace!("Hw breakpoint {} being triggered", idx);
@@ -218,10 +257,11 @@ impl Debugger {
                 d6 >>= 1;
             }
 
+            let d6o = HardwareBreakpoint::d6_addr();
             self.handle.write_user(d6o, 0x0).await?;
         }
-
         tracing::trace!("Handled hardware breakpoints");
+
         while !self.delayed_msgs.is_empty() {
             let msg = self.delayed_msgs.pop_front().unwrap();
             let _ = self.handle_stopped_msg(msg).await;
@@ -230,13 +270,10 @@ impl Debugger {
         if !self.on_interrupt.is_empty() {
             self.send_interrupts().await;
         }
-
         tracing::trace!("Handled all msgs & interrupts");
 
         // Handle Stepping
-        if stepped {
-            self.is_stepping = false;
-            self.is_stopped = true;
+        if event.step {
             self.send_steps().await;
         }
         tracing::trace!("Handled steps");
@@ -245,8 +282,76 @@ impl Debugger {
         Ok(())
     }
 
+    async fn classify_events(
+        &self,
+        batch: &StopBatch,
+        prev_state: &ExecutionState,
+    ) -> Result<StopEvent> {
+        let mut summary = StopEvent {
+            interrupt: false,
+            step: false,
+            unhandled_signal: None,
+            regs: None,
+            hardware: None,
+            software: None,
+        };
+
+        let d6o = HardwareBreakpoint::d6_addr();
+        let is_interrupt = matches!(
+            prev_state,
+            ExecutionState::PendingStop(StopReason::UserInterrupt)
+        );
+        summary.interrupt = is_interrupt;
+
+        let is_stepping = matches!(
+            prev_state,
+            ExecutionState::PendingStop(StopReason::Stepping { .. })
+        );
+
+        for (event, _) in &batch.events {
+            match event {
+                WaitStatus::PtraceEvent(_pid, nix::sys::signal::Signal::SIGTRAP, _)
+                | WaitStatus::Stopped(_pid, nix::sys::signal::Signal::SIGTRAP) => {
+                    if is_stepping {
+                        summary.step = true;
+                        continue;
+                    }
+
+                    let regs = self.handle.getregs().await?;
+                    let d6 = self.handle.read_user(d6o).await? & 0xF;
+                    if d6 > 0 {
+                        summary.hardware = Some((d6 & 0x8) as u8);
+                    }
+
+                    for (sw_bp, _) in self.sw_bps.iter() {
+                        if sw_bp.loc as u64 == regs.rip.saturating_sub(1) {
+                            summary.software = Some(sw_bp.id);
+                            break;
+                        }
+                    }
+                    summary.regs = Some(regs);
+                }
+
+                WaitStatus::PtraceEvent(_pid, sig, _) => {
+                    tracing::warn!("Unhandled ptrace event status signal: {sig}");
+                    summary.unhandled_signal = Some(*sig);
+                }
+                WaitStatus::Stopped(_pid, sig) => {
+                    tracing::warn!("Unhandled stop event status signal: {sig}");
+                    summary.unhandled_signal = Some(*sig);
+                }
+                status => {
+                    let info = self.handle.getsiginfo().await;
+                    tracing::warn!("Unhandled event: {status:?} with info {info:?}");
+                }
+            }
+        }
+
+        Ok(summary)
+    }
+
     fn is_stopped(&self) -> bool {
-        self.is_stopped
+        matches!(self.exec_state, ExecutionState::Stopped)
     }
 
     fn handle_task_send<T>(
@@ -278,7 +383,7 @@ impl Debugger {
                 self.handle_task_send(sender.send(id), id, TaskStatus::Running);
                 return Ok(true);
             }
-            DebuggerMessage::RemoveTask((id, sender)) => {
+            DebuggerMessage::RemoveTask(id, sender) => {
                 tracing::debug!("Debugger removing task");
 
                 self.tstatus.remove(&id);
@@ -290,7 +395,7 @@ impl Debugger {
                 self.tstatus.remove(&id);
                 let _ = self.attempt_resume().await;
             }
-            DebuggerMessage::Continue((id, sender)) => {
+            DebuggerMessage::Continue(id, sender) => {
                 tracing::debug!("Debugger got {id} wants continue");
                 self.on_continue.push((id, sender));
                 self.tstatus.insert(id, TaskStatus::Waiting);
@@ -298,14 +403,14 @@ impl Debugger {
             // DebuggerMessage::TaskWaiting(id) => {
             //     self.tstatus.insert(id, TaskStatus::Waiting);
             // }
-            DebuggerMessage::Step((id, sender)) => {
+            DebuggerMessage::Step(id, sender) => {
                 tracing::debug!("Debugger got {id} wants step");
                 self.on_step.push((id, sender));
                 self.tstatus.insert(id, TaskStatus::Waiting);
             }
-            DebuggerMessage::Interrupt((id, sender)) => {
+            DebuggerMessage::Interrupt(id, sender) => {
                 tracing::debug!("Debugger got {id} wants interrupt");
-                if !self.is_stopped {
+                if !self.is_stopped() {
                     tracing::debug!("Debugger sending interrupt");
 
                     self.handle.send_interrupt().await?
@@ -316,12 +421,12 @@ impl Debugger {
 
                 return Ok(true);
             }
-            DebuggerMessage::ReqControl((id, sender)) => {
+            DebuggerMessage::ReqControl(id, sender) => {
                 tracing::debug!("Task {id} requested control from debugger");
                 self.req_control.push_back((id, sender));
                 self.tstatus.insert(id, TaskStatus::Waiting);
             }
-            DebuggerMessage::CreateHwBreakpoint((task_id, sender)) => {
+            DebuggerMessage::CreateHwBreakpoint(task_id, sender) => {
                 tracing::debug!("Debugger got {task_id} created hw breakpoint");
                 let idx = self.hw_bps.iter().position(|v| v.is_none());
                 if let Some(idx) = idx {
@@ -335,8 +440,22 @@ impl Debugger {
                     sender.send(None).with_err("debugger create hw bp reply")?
                 }
             }
+            DebuggerMessage::CreateSwBreakpoint(task_id, sender) => {
+                let (esend, erecv) = mpsc::channel(10);
+                let bk = SoftwareBreakpoint {
+                    is_enabled: false,
+                    loc: 0,
+                    id: self.sw_bps.len(),
+                    orig_byte: 0x00,
+                };
+
+                self.sw_bps.push((bk, vec![(task_id, esend)]));
+                sender
+                    .send(Some((bk, erecv)))
+                    .with_err("debugger create hw bp reply")?;
+            }
             DebuggerMessage::GracefulShutdown => {
-                if !self.is_stopped {
+                if !self.is_stopped() {
                     tracing::warn!("Tried shutdown debugger while running");
                     return Ok(true);
                 }
@@ -356,7 +475,7 @@ impl Debugger {
                 return Ok(false);
             }
             DebuggerMessage::StoppedMessage(stopped_message) => {
-                if self.is_stopped {
+                if self.is_stopped() {
                     self.handle_stopped_msg(stopped_message).await?;
                 } else {
                     self.delayed_msgs.push_back(stopped_message);
@@ -371,7 +490,7 @@ impl Debugger {
 
     async fn handle_stopped_msg(&mut self, msg: StoppedMessage) -> Result<()> {
         match msg {
-            StoppedMessage::ModifyHwBreakpoint((hw_bk, sender)) => {
+            StoppedMessage::ModifyHwBreakpoint(hw_bk, sender) => {
                 tracing::debug!("Debugger modified hw breakpoint");
                 let mut d7 = self.handle.read_user(HardwareBreakpoint::d7_addr()).await?;
                 // There may be a race condition if the program is still running or struct is run in
@@ -394,7 +513,7 @@ impl Debugger {
 
                 let _ = sender.send(()).with_err("debugger modify hw bp reply");
             }
-            StoppedMessage::DeleteHwBreakpoint((hw_bk, sender)) => {
+            StoppedMessage::DeleteHwBreakpoint(hw_bk, sender) => {
                 tracing::debug!("Debugger deleting hw breakpoint");
 
                 let e = self.delete_breakpoint(hw_bk.id).await;
@@ -402,6 +521,44 @@ impl Debugger {
                     tracing::debug!("Debugger failed to write d7: {e}");
                 }
                 tracing::debug!("Debugger deleted hw breakpoint");
+                sender.map(|s| s.send(()));
+            }
+            StoppedMessage::ModifySwBreakpoint(sw_bk, sender) => {
+                for (old_bp, _) in self.sw_bps.iter_mut() {
+                    if sw_bk.id == old_bp.id {
+                        if old_bp.is_enabled {
+                            let _ = self
+                                .handle
+                                .write_vec_memory(old_bp.loc as usize, vec![old_bp.orig_byte])
+                                .await;
+                        }
+
+                        if sw_bk.is_enabled {
+                            let _ = self
+                                .handle
+                                .write_vec_memory(sw_bk.loc as usize, vec![sw_bk.orig_byte])
+                                .await;
+                        }
+                        *old_bp = sw_bk;
+                        break;
+                    }
+                }
+                let _ = sender.send(()).with_err("debugger modify sw bp reply");
+            }
+            StoppedMessage::DeleteSwBreakpoint(sw_bk, sender) => {
+                // TODO: Improve deletion to allow for deallocation
+                for (old_bp, _) in self.sw_bps.iter_mut() {
+                    if sw_bk.id == old_bp.id {
+                        let _ = self
+                            .handle
+                            .write_vec_memory(old_bp.loc as usize, vec![old_bp.orig_byte])
+                            .await;
+                        old_bp.is_enabled = false;
+
+                        break;
+                    }
+                }
+                tracing::debug!("Debugger deleted sw breakpoint");
                 sender.map(|s| s.send(()));
             }
         }
@@ -446,12 +603,25 @@ impl Debugger {
             return Ok(());
         }
 
+        // Handle reinstalling sw bp
+        if let ExecutionState::PendingStop(StopReason::Stepping {
+            restore: Some(bp_id),
+        }) = self.prestop_state
+        {
+            if let Some((bp, _)) = self.sw_bps.get(bp_id) {
+                if bp.is_enabled {
+                    self.handle
+                        .write_vec_memory(bp.loc as usize, vec![0xcc])
+                        .await?;
+                }
+            }
+        }
+
         // Handle any step requests
         if !self.on_step.is_empty() {
-            self.is_stepping = true;
             self.handle.step(None).await?;
             // Step requests handled after step
-            self.is_stopped = false;
+            self.exec_state = ExecutionState::PendingStop(StopReason::Stepping { restore: None });
             tracing::trace!("Resuming step");
             return Ok(());
         }
@@ -459,8 +629,8 @@ impl Debugger {
         // Handle any continue requests
         tracing::trace!("Resuming cont");
         self.handle.cont(None).await?;
+        self.exec_state = ExecutionState::Running;
         self.send_continues().await;
-        self.is_stopped = false;
         Ok(())
     }
 

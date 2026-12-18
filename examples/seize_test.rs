@@ -25,8 +25,7 @@ fn main() -> Result<()> {
             let found = found_map.clone();
 
             println!("Quick setup happening");
-            let (debugger, mut spawner, thread) =
-                async_debugger::Debugger::quick_setup(pid).await?;
+            let (debugger, mut spawner, thread) = async_debugger::Debugger::quick_setup(pid)?;
             println!("Performed quick_setup");
             let mut task = spawner.task().await.unwrap();
 
