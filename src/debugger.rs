@@ -472,6 +472,14 @@ impl Debugger {
                     .handle
                     .write_user(HardwareBreakpoint::d7_addr(), 0)
                     .await;
+
+                for (swbp, _) in self.sw_bps.iter() {
+                    if swbp.is_enabled {
+                        let _ = self
+                            .handle
+                            .write_vec_memory(swbp.loc as usize, vec![swbp.orig_byte]);
+                    }
+                }
                 let _ = self.handle.cont(None).await;
                 tracing::info!("Debugger shutting down");
                 return Ok(false);
