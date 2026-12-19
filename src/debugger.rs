@@ -127,6 +127,7 @@ impl Debugger {
                 on_step: Default::default(),
                 on_continue: Default::default(),
                 req_control: Default::default(),
+                unhandled_event: None,
                 hw_bps: [const { None }; 4],
                 delayed_msgs: Default::default(),
                 exec_state: ExecutionState::Running,
