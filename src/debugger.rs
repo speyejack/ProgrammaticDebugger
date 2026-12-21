@@ -185,6 +185,7 @@ impl Debugger {
     async fn handle_stopping(&mut self, batch: StopBatch) -> Result<()> {
         let prev_state = std::mem::replace(&mut self.exec_state, ExecutionState::Stopped);
         self.prestop_state = prev_state;
+        tracing::trace!("Stopping: {:?}", self.prestop_state);
 
         let event = self.classify_events(&batch, &self.prestop_state).await?;
         self.unhandled_event = event.unhandled_signal;
