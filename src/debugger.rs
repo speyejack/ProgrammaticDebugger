@@ -95,7 +95,6 @@ pub(crate) enum DebuggerMessage {
         oneshot::Sender<Option<(HardwareBreakpoint, mpsc::Receiver<user_regs_struct>)>>,
     ),
     StoppedMessage(StoppedMessage),
-    GracefulShutdown,
 }
 
 pub(crate) enum StoppedMessage {
@@ -106,6 +105,7 @@ pub(crate) enum StoppedMessage {
     DeleteSwBreakpoint(SoftwareBreakpoint, Option<oneshot::Sender<()>>),
     ModifyHwBreakpoint(HardwareBreakpoint, oneshot::Sender<()>),
     DeleteHwBreakpoint(HardwareBreakpoint, Option<oneshot::Sender<()>>),
+    GracefulShutdown,
 }
 
 impl Debugger {
@@ -461,37 +461,9 @@ impl Debugger {
                     .send(Some((bk, erecv)))
                     .with_err("debugger create hw bp reply")?;
             }
-            DebuggerMessage::GracefulShutdown => {
-                if !self.is_stopped() {
-                    tracing::warn!("Tried shutdown debugger while running");
-                    return Ok(true);
-                }
-
-                for maybe_hwbp in self.hw_bps.iter_mut() {
-                    if let Some((_task_id, bp, _sender)) = maybe_hwbp.take() {
-                        let _ = self.handle.write_user(bp.dx_addr(), 0).await;
-                    }
-                }
-
-                let _ = self
-                    .handle
-                    .write_user(HardwareBreakpoint::d7_addr(), 0)
-                    .await;
-
-                for (swbp, _) in self.sw_bps.iter() {
-                    if swbp.is_enabled {
-                        let _ = self
-                            .handle
-                            .write_vec_memory(swbp.loc as usize, vec![swbp.orig_byte]);
-                    }
-                }
-                let _ = self.handle.cont(None).await;
-                tracing::info!("Debugger shutting down");
-                return Ok(false);
-            }
             DebuggerMessage::StoppedMessage(stopped_message) => {
                 if self.is_stopped() {
-                    self.handle_stopped_msg(stopped_message).await?;
+                    return self.handle_stopped_msg(stopped_message).await;
                 } else {
                     self.delayed_msgs.push_back(stopped_message);
                     self.handle.send_interrupt().await?;
@@ -503,7 +475,7 @@ impl Debugger {
         Ok(true)
     }
 
-    async fn handle_stopped_msg(&mut self, msg: StoppedMessage) -> Result<()> {
+    async fn handle_stopped_msg(&mut self, msg: StoppedMessage) -> Result<bool> {
         match msg {
             StoppedMessage::ModifyHwBreakpoint(hw_bk, sender) => {
                 tracing::debug!("Debugger modified hw breakpoint");
@@ -576,8 +548,36 @@ impl Debugger {
                 tracing::debug!("Debugger deleted sw breakpoint");
                 sender.map(|s| s.send(()));
             }
+            StoppedMessage::GracefulShutdown => {
+                if !self.is_stopped() {
+                    tracing::warn!("Tried shutdown debugger while running");
+                    return Ok(true);
+                }
+
+                for maybe_hwbp in self.hw_bps.iter_mut() {
+                    if let Some((_task_id, bp, _sender)) = maybe_hwbp.take() {
+                        let _ = self.handle.write_user(bp.dx_addr(), 0).await;
+                    }
+                }
+
+                let _ = self
+                    .handle
+                    .write_user(HardwareBreakpoint::d7_addr(), 0)
+                    .await;
+
+                for (swbp, _) in self.sw_bps.iter() {
+                    if swbp.is_enabled {
+                        let _ = self
+                            .handle
+                            .write_vec_memory(swbp.loc as usize, vec![swbp.orig_byte]);
+                    }
+                }
+                let _ = self.handle.cont(None).await;
+                tracing::info!("Debugger shutting down");
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn attempt_resume(&mut self) -> Result<()> {

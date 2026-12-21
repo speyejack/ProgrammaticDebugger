@@ -35,7 +35,12 @@ impl Task {
     }
 
     pub async fn req_shutdown(mut self) {
-        let _ = self.sender.send(DebuggerMessage::GracefulShutdown).await;
+        let _ = self
+            .sender
+            .send(DebuggerMessage::StoppedMessage(
+                StoppedMessage::GracefulShutdown,
+            ))
+            .await;
     }
 
     pub async fn complete(mut self) {
