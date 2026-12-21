@@ -57,12 +57,17 @@ impl Task {
     }
 
     pub async fn cont(&mut self) -> Result<()> {
+        let reply = self.request_continue().await?;
+        Ok(reply.await.with_err("task continue")?)
+    }
+
+    pub async fn request_continue(&mut self) -> Result<oneshot::Receiver<()>> {
         let (send, reply) = oneshot::channel();
         self.sender
             .send(DebuggerMessage::Continue(self.id, send))
             .await
             .with_err("task continue")?;
-        Ok(reply.await.with_err("task continue")?)
+        Ok(reply)
     }
 
     pub async fn step(&mut self) -> Result<()> {
