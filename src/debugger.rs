@@ -51,18 +51,21 @@ enum TaskStatus {
     Waiting,
 }
 
+#[derive(Debug, Clone)]
 enum ExecutionState {
     Running,
     PendingStop(StopReason),
     Stopped,
 }
 
+#[derive(Debug, Clone)]
 enum StopReason {
     UserInterrupt,
     MessageProcessing,
     Stepping { restore: Option<BreakpointID> },
 }
 
+#[derive(Debug, Clone)]
 struct StopEvent {
     interrupt: bool,
     step: bool,
