@@ -417,16 +417,17 @@ impl Debugger {
             }
             DebuggerMessage::Interrupt(id, sender) => {
                 tracing::debug!("Debugger got {id} wants interrupt");
-                if !self.is_stopped() {
-                    tracing::debug!("Debugger sending interrupt");
-
-                    self.handle.send_interrupt().await?
-                }
-
                 self.tstatus.insert(id, TaskStatus::Waiting);
                 self.on_interrupt.push((id, sender));
 
-                return Ok(true);
+                if !self.is_stopped() {
+                    tracing::debug!("Debugger sending interrupt");
+
+                    self.handle.send_interrupt().await?;
+                    self.exec_state = ExecutionState::PendingStop(StopReason::UserInterrupt);
+
+                    return Ok(true);
+                }
             }
             DebuggerMessage::ReqControl(id, sender) => {
                 tracing::debug!("Task {id} requested control from debugger");
