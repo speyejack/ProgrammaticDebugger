@@ -200,7 +200,7 @@ impl Debugger {
                 bp.uninstall(&self.handle).await?;
                 regs.rip = target_rip;
                 self.handle.setregs(regs).await?;
-                self.handle.cont(None).await?;
+                self.handle.step(None).await?;
                 tracing::trace!("Beginning step");
                 self.exec_state = ExecutionState::PendingStop(StopReason::Stepping {
                     restore: Some(bp_id),
