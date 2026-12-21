@@ -326,7 +326,7 @@ impl Debugger {
                     let regs = self.handle.getregs().await?;
                     let d6 = self.handle.read_user(d6o).await? & 0xF;
                     if d6 > 0 {
-                        summary.hardware = Some((d6 & 0x8) as u8);
+                        summary.hardware = Some(d6 as u8);
                     }
 
                     for (sw_bp, _) in self.sw_bps.iter() {
