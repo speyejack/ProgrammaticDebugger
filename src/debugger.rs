@@ -193,15 +193,15 @@ impl Debugger {
 
         // Handle uninstall phase of software breakpoint
         if let Some(bp_id) = event.software {
+            tracing::trace!("Uninstalling sw breakpoint and stepping");
             let mut regs = event.regs.unwrap();
             let target_rip = event.regs.unwrap().rip.saturating_sub(1);
             if let Some((bp, _)) = self.sw_bps.get(bp_id) {
-                self.handle
-                    .write_vec_memory(target_rip as usize, vec![bp.orig_byte])
-                    .await?;
+                bp.uninstall(&self.handle).await?;
                 regs.rip = target_rip;
                 self.handle.setregs(regs).await?;
                 self.handle.cont(None).await?;
+                tracing::trace!("Beginning step");
                 self.exec_state = ExecutionState::PendingStop(StopReason::Stepping {
                     restore: Some(bp_id),
                 });
@@ -514,17 +514,11 @@ impl Debugger {
                 for (old_bp, _) in self.sw_bps.iter_mut() {
                     if sw_bk.id == old_bp.id {
                         if old_bp.is_enabled {
-                            let _ = self
-                                .handle
-                                .write_vec_memory(old_bp.loc as usize, vec![old_bp.orig_byte])
-                                .await;
+                            let _ = old_bp.uninstall(&self.handle).await;
                         }
 
                         if sw_bk.is_enabled {
-                            let _ = self
-                                .handle
-                                .write_vec_memory(sw_bk.loc as usize, vec![sw_bk.orig_byte])
-                                .await;
+                            let _ = sw_bk.install(&self.handle).await;
                         }
                         *old_bp = sw_bk;
                         break;
@@ -536,11 +530,8 @@ impl Debugger {
                 // TODO: Improve deletion to allow for deallocation
                 for (old_bp, _) in self.sw_bps.iter_mut() {
                     if sw_bk.id == old_bp.id {
-                        let _ = self
-                            .handle
-                            .write_vec_memory(old_bp.loc as usize, vec![old_bp.orig_byte])
-                            .await;
                         old_bp.is_enabled = false;
+                        let _ = old_bp.uninstall(&self.handle).await;
 
                         break;
                     }
@@ -567,9 +558,7 @@ impl Debugger {
 
                 for (swbp, _) in self.sw_bps.iter() {
                     if swbp.is_enabled {
-                        let _ = self
-                            .handle
-                            .write_vec_memory(swbp.loc as usize, vec![swbp.orig_byte]);
+                        let _ = swbp.uninstall(&self.handle).await;
                     }
                 }
                 let _ = self.handle.cont(None).await;
@@ -625,9 +614,7 @@ impl Debugger {
         {
             if let Some((bp, _)) = self.sw_bps.get(bp_id) {
                 if bp.is_enabled {
-                    self.handle
-                        .write_vec_memory(bp.loc as usize, vec![0xcc])
-                        .await?;
+                    bp.install(&self.handle).await?;
                 }
             }
         }

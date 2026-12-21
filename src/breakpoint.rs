@@ -1,5 +1,7 @@
 use std::mem::offset_of;
 
+use crate::{Result, TraceeHandle};
+
 #[derive(Debug, Clone, Copy)]
 pub struct SoftwareBreakpoint {
     pub(crate) id: usize,
@@ -145,5 +147,21 @@ impl SoftwareBreakpoint {
             orig_byte: original_byte,
             ..*self
         }
+    }
+
+    pub(crate) async fn install(&self, handle: &TraceeHandle) -> Result<()> {
+        let orig = handle.read(self.loc as u64).await?;
+        let new = (orig & 0xFFFFFFFFFFFFFF00u64 as i64) | 0xcc;
+        handle.write(self.loc as u64, new).await?;
+        println!("Install Orig: {orig:x}, new: {new:x}");
+        Ok(())
+    }
+
+    pub(crate) async fn uninstall(&self, handle: &TraceeHandle) -> Result<()> {
+        let orig = handle.read(self.loc as u64).await?;
+        let new = (orig & 0xFFFFFFFFFFFFFF00u64 as i64) | (self.orig_byte as i64);
+        handle.write(self.loc as u64, new).await?;
+        println!("Uninstall Orig: {orig:x}, new: {new:x}");
+        Ok(())
     }
 }
